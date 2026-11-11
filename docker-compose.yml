@@ -1,0 +1,21 @@
+services:
+  chainbell:
+    extra_hosts:
+    - "host.docker.internal:host-gateway"
+    build: .
+    image: chainbell:latest
+    ports:
+      - "8080:8080"
+    environment:
+      # Leave empty to have a key generated and printed in the logs on first start.
+      CHAINBELL_API_KEY: ${CHAINBELL_API_KEY:-}
+      # Referenced from chainbell.toml as ${ALCHEMY_KEY}, ${HELIUS_KEY}, ...
+      # ALCHEMY_KEY: ${ALCHEMY_KEY}
+    volumes:
+      - chainbell-data:/data
+      # Your own chains and endpoints (start from chainbell.example.toml):
+      # - ./chainbell.toml:/etc/chainbell/chainbell.toml:ro
+    restart: unless-stopped
+
+volumes:
+  chainbell-data:

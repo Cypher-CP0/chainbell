@@ -1,0 +1,63 @@
+# chainbell configuration.
+#
+# Copy to chainbell.toml and edit. With no config file at all, chainbell starts
+# with exactly this file, so the public endpoints below are what you get by default.
+# They are rate-limited: fine for trying things out, swap in your own for real use.
+#
+# ${ENV_VAR} is expanded anywhere in this file, e.g.
+#   rpc_urls = ["https://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}"]
+
+[server]
+bind = "0.0.0.0:8080"
+# Bearer token for the API. If unset (and CHAINBELL_API_KEY is unset), one is
+# generated on first start, stored in the database, and printed in the logs.
+# api_key = "change-me"
+
+[storage]
+path = "chainbell.db"
+retention_days = 30
+
+[delivery]
+timeout_secs = 10
+max_attempts = 10
+concurrency = 16
+
+# ---------------------------------------------------------------------------
+# Chains. `id` is your name for the chain; `family` picks the adapter.
+# Any EVM chain works with family = "evm": just add another block.
+# rpc_urls are tried in order with automatic failover.
+# ---------------------------------------------------------------------------
+
+[[chains]]
+id = "ethereum"
+family = "evm"
+rpc_urls = ["https://ethereum-rpc.publicnode.com", "https://eth.llamarpc.com"]
+confirmations = 12        # blocks until an event is "confirmed"
+poll_interval_ms = 6000
+# max_block_range = 100   # blocks per eth_getLogs call while catching up
+# reorg_depth = 64        # how many recent blocks are tracked for reorg detection
+
+[[chains]]
+id = "base"
+family = "evm"
+rpc_urls = ["https://mainnet.base.org", "https://base-rpc.publicnode.com"]
+confirmations = 30
+poll_interval_ms = 4000
+
+[[chains]]
+id = "polygon"
+family = "evm"
+rpc_urls = ["https://polygon-bor-rpc.publicnode.com"]
+confirmations = 64
+reorg_depth = 128
+poll_interval_ms = 4000
+
+[[chains]]
+id = "solana"
+family = "solana"
+rpc_urls = ["https://api.mainnet-beta.solana.com"]
+# "confirmed": events arrive in about a second as `included`, then `confirmed`
+#              once the cluster finalizes them.
+# "finalized": events arrive only once final (about 13 seconds later).
+commitment = "confirmed"
+poll_interval_ms = 5000
