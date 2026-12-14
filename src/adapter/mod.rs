@@ -20,6 +20,11 @@ pub trait ChainAdapter: Send + Sync + 'static {
     /// Family name, e.g. `evm`.
     fn family(&self) -> &'static str;
 
+    /// RPC errors by zero-based endpoint index, in configured order.
+    fn rpc_error_counts(&self) -> Vec<u64> {
+        Vec::new()
+    }
+
     /// Subscription kinds this family understands.
     fn kinds(&self) -> &'static [&'static str];
 

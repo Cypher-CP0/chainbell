@@ -369,6 +369,10 @@ impl ChainAdapter for SolanaAdapter {
         "solana"
     }
 
+    fn rpc_error_counts(&self) -> Vec<u64> {
+        self.rpc.error_counts()
+    }
+
     fn kinds(&self) -> &'static [&'static str] {
         &["token_transfer", "native_transfer", "address_activity"]
     }
@@ -469,7 +473,8 @@ impl ChainAdapter for SolanaAdapter {
         let mut events: Vec<Matched> = txs.iter().flat_map(|(sig, tx)| derive(&self.chain, sig, tx, &filters)).collect();
         events.sort_by_key(|m| m.event.block_number);
 
-        Ok(PollOutput { events, orphaned_blocks: vec![], head, final_height, cursor: serde_json::to_value(new)?, more })
+        let last_processed = (!more).then_some(head);
+        Ok(PollOutput { events, orphaned_blocks: vec![], head, last_processed, final_height, cursor: serde_json::to_value(new)?, more })
     }
 
     async fn settle(&self, pending: &[ChainEvent], final_height: u64) -> Result<Vec<(String, Verdict)>> {

@@ -15,13 +15,14 @@ pub mod abi;
 use crate::adapter::ChainAdapter;
 use crate::config::ChainConfig;
 use crate::model::{ChainEvent, Matched, PollOutput, Subscription, event_id};
-use crate::rpc::RpcClient;
+use crate::rpc::{LogRangeLimit, RpcClient};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const TRANSFER_TOPIC: &str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
@@ -34,6 +35,7 @@ pub struct EvmAdapter {
     confirmations: u64,
     reorg_depth: u64,
     max_block_range: u64,
+    log_range: AtomicU64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -327,6 +329,7 @@ impl EvmAdapter {
             // or an event could go final without its block being watched.
             reorg_depth: reorg_depth.max(confirmations + 8),
             max_block_range: max_block_range.max(1),
+            log_range: AtomicU64::new(max_block_range.max(1)),
         }
     }
 
@@ -452,6 +455,10 @@ impl ChainAdapter for EvmAdapter {
         "evm"
     }
 
+    fn rpc_error_counts(&self) -> Vec<u64> {
+        self.rpc.error_counts()
+    }
+
     fn kinds(&self) -> &'static [&'static str] {
         &["token_transfer", "native_transfer", "log"]
     }
@@ -481,7 +488,8 @@ impl ChainAdapter for EvmAdapter {
             .collect();
 
         let finish = |cur: Cursor, events: Vec<Matched>, orphaned: Vec<String>, more: bool| -> Result<PollOutput> {
-            Ok(PollOutput { events, orphaned_blocks: orphaned, head, final_height, cursor: serde_json::to_value(cur)?, more })
+            let last_processed = Some(cur.next.saturating_sub(1).min(head));
+            Ok(PollOutput { events, orphaned_blocks: orphaned, head, last_processed, final_height, cursor: serde_json::to_value(cur)?, more })
         };
 
         // 1. Reorg check: is the newest block we scanned still canonical?
@@ -514,7 +522,31 @@ impl ChainAdapter for EvmAdapter {
         let need_full = filters.iter().any(|(_, f)| matches!(f, Filter::Native { .. }));
         let queries: Vec<LogQuery> = filters.iter().filter_map(|(_, f)| f.log_query()).collect();
         let range = if need_full { self.max_block_range.min(FULL_BLOCK_BATCH) } else { self.max_block_range };
-        let to = head.min(cur.next + range - 1);
+        let mut width = range.min(head - cur.next + 1);
+        if !queries.is_empty() {
+            width = width.min(self.log_range.load(Ordering::Relaxed));
+        }
+        let (to, logs) = loop {
+            let to = cur.next + width - 1;
+            if queries.is_empty() {
+                break (to, Vec::new());
+            }
+            match self.fetch_logs(cur.next, to, &queries).await {
+                Ok(logs) => {
+                    let learned = self.log_range.load(Ordering::Relaxed);
+                    if width == learned {
+                        let next = width.saturating_add((width / 8).max(1));
+                        self.log_range.store(next.min(self.max_block_range), Ordering::Relaxed);
+                    }
+                    break (to, logs);
+                }
+                Err(e) if e.is::<LogRangeLimit>() && width > 1 => {
+                    width /= 2;
+                    self.log_range.store(width, Ordering::Relaxed);
+                }
+                Err(e) => return Err(e),
+            }
+        };
         // Only blocks close enough to the head to be reorged need their hashes tracked.
         let track_from = cur.next.max((head + 1).saturating_sub(self.reorg_depth));
         let fetch_from = if need_full { cur.next } else { track_from };
@@ -546,20 +578,18 @@ impl ChainAdapter for EvmAdapter {
             }
         };
 
-        if !queries.is_empty() {
-            for log in self.fetch_logs(cur.next, to, &queries).await? {
-                if log.block_number < cur.next || log.block_number > to {
-                    continue;
-                }
-                let block = by_height.get(&log.block_number);
-                if block.is_some_and(|b| b.hash != log.block_hash) {
-                    bail!("log from a non-canonical block at height {}; retrying", log.block_number);
-                }
-                let ts = block.and_then(|b| b.timestamp).or(log.timestamp);
-                for (sub, f) in &filters {
-                    if let Some(ev) = self.log_event(f, &log, ts) {
-                        add((log.block_number, log.log_index), ev, sub);
-                    }
+        for log in logs {
+            if log.block_number < cur.next || log.block_number > to {
+                continue;
+            }
+            let block = by_height.get(&log.block_number);
+            if block.is_some_and(|b| b.hash != log.block_hash) {
+                bail!("log from a non-canonical block at height {}; retrying", log.block_number);
+            }
+            let ts = block.and_then(|b| b.timestamp).or(log.timestamp);
+            for (sub, f) in &filters {
+                if let Some(ev) = self.log_event(f, &log, ts) {
+                    add((log.block_number, log.log_index), ev, sub);
                 }
             }
         }

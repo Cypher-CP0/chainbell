@@ -106,7 +106,15 @@ pub struct Harness {
 impl Harness {
     pub async fn start(adapters: Vec<(&str, Arc<dyn ChainAdapter>)>) -> Harness {
         let db = Db::open(":memory:").unwrap();
-        let deliverer = Deliverer::new(db.clone(), DeliveryConfig { timeout_secs: 5, max_attempts: 3, concurrency: 4 }).unwrap();
+        let deliverer = Deliverer::new(
+            db.clone(),
+            DeliveryConfig { timeout_secs: 5, max_attempts: 3, concurrency: 4, allow_private_webhooks: true, ..DeliveryConfig::default() },
+        )
+        .unwrap();
+        Self::start_with(db, deliverer, adapters).await
+    }
+
+    pub async fn start_with(db: Db, deliverer: Deliverer, adapters: Vec<(&str, Arc<dyn ChainAdapter>)>) -> Harness {
         let adapters: BTreeMap<String, Arc<dyn ChainAdapter>> = adapters.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         let state = AppState { db: db.clone(), adapters: Arc::new(adapters), api_key: Arc::new(API_KEY.to_string()), deliverer: deliverer.clone() };
         let api = serve(api::router(state)).await;

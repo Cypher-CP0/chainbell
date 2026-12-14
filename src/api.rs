@@ -56,11 +56,12 @@ pub fn router(state: AppState) -> Router {
         .route("/subscriptions/{id}/pause", post(pause_subscription))
         .route("/subscriptions/{id}/resume", post(resume_subscription))
         .route("/subscriptions/{id}/test", post(test_subscription))
+        .route("/subscriptions/{id}/rotate-secret", post(rotate_secret))
         .route("/events", get(list_events))
         .route("/deliveries", get(list_deliveries))
         .route("/deliveries/{id}/retry", post(retry_delivery))
         .layer(middleware::from_fn_with_state(state.clone(), auth));
-    Router::new().route("/healthz", get(|| async { Json(json!({"ok": true})) })).nest("/v1", v1).with_state(state)
+    Router::new().route("/healthz", get(|| async { Json(json!({"ok": true})) })).route("/metrics", get(metrics)).nest("/v1", v1).with_state(state)
 }
 
 /// Compare without leaking where the first difference is.
@@ -74,6 +75,11 @@ async fn auth(State(state): State<AppState>, req: Request, next: Next) -> Respon
         Some(t) if constant_time_eq(t.as_bytes(), state.api_key.as_bytes()) => next.run(req).await,
         _ => ApiError(StatusCode::UNAUTHORIZED, "missing or wrong API key (send: Authorization: Bearer <key>)".into()).into_response(),
     }
+}
+
+async fn metrics(State(s): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let body = crate::metrics::render(&s).await?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body))
 }
 
 async fn chains(State(s): State<AppState>) -> ApiResult {
@@ -116,10 +122,7 @@ async fn create_subscription(State(s): State<AppState>, Json(body): Json<CreateS
         .ok_or_else(|| bad(format!("unknown chain {:?}; configured chains: {}", body.chain, s.adapters.keys().cloned().collect::<Vec<_>>().join(", "))))?;
     let filter = adapter.validate(&body.kind, &body.filter).map_err(|e| bad(format!("{e:#}")))?;
 
-    let url = reqwest::Url::parse(&body.webhook_url).map_err(|_| bad("webhook_url is not a valid URL"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(bad("webhook_url must be an http(s) URL"));
-    }
+    let url = s.deliverer.validate_url(&body.webhook_url).await.map_err(|e| bad(e.to_string()))?;
 
     let mut deliver_on = vec![];
     for name in body.deliver_on.unwrap_or_else(|| vec!["confirmed".into()]) {
@@ -145,17 +148,17 @@ async fn create_subscription(State(s): State<AppState>, Json(body): Json<CreateS
         chain: body.chain,
         kind: body.kind,
         filter,
-        webhook_url: body.webhook_url,
+        webhook_url: url.to_string(),
         secret: body.secret.unwrap_or_else(|| random_secret("whsec")),
         deliver_on,
         status: "active".into(),
         created_at: now(),
     };
     s.db.insert_subscription(sub.clone()).await?;
-    // The only time the secret is ever returned.
+    // Return the secret only when creating or rotating it.
     let mut v = serde_json::to_value(&sub).map_err(anyhow::Error::from)?;
     v["secret"] = json!(sub.secret);
-    Ok((StatusCode::CREATED, Json(v)).into_response())
+    Ok((StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -206,9 +209,17 @@ async fn set_status(s: &AppState, id: &str, status: &str) -> ApiResult {
 /// Send a signed `ping` to the subscription's endpoint and report what came back.
 async fn test_subscription(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let sub = s.db.subscription(&id).await?.ok_or_else(|| not_found("subscription"))?;
-    let body = payload(&random_id("dlv"), "ping", &sub.id, now(), None);
+    let body = payload(&random_id("dlv"), "ping", &id, now(), None);
     let res = s.deliverer.send(&sub.webhook_url, &sub.secret, &body).await;
     Ok(Json(json!({"delivered": res.ok(), "http_status": res.status, "error": res.error})))
+}
+
+async fn rotate_secret(State(s): State<AppState>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let secret = random_secret("whsec");
+    if !s.db.rotate_subscription_secret(&id, &secret).await? {
+        return Err(not_found("subscription"));
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(json!({"id": id, "secret": secret}))).into_response())
 }
 
 async fn list_events(State(s): State<AppState>, Query(q): Query<ListQuery>) -> ApiResult {

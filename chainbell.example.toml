@@ -1,7 +1,7 @@
 # chainbell configuration.
 #
 # Copy to chainbell.toml and edit. With no config file at all, chainbell starts
-# with exactly this file, so the public endpoints below are what you get by default.
+# with this file and the public RPC endpoints below.
 # They are rate-limited: fine for trying things out, swap in your own for real use.
 #
 # ${ENV_VAR} is expanded anywhere in this file, e.g.
@@ -13,6 +13,7 @@ bind = "0.0.0.0:8080"
 # generated on first start, stored in the database, and printed in the logs.
 # api_key = "change-me"
 
+# Set CHAINBELL_ENCRYPTION_KEY to a persistent 32-byte hex key for file storage.
 [storage]
 path = "chainbell.db"
 retention_days = 30
@@ -21,6 +22,9 @@ retention_days = 30
 timeout_secs = 10
 max_attempts = 10
 concurrency = 16
+per_host_concurrency = 2
+auto_pause_after_secs = 21600 # six hours of continuous failure, or 0 to disable
+# ALLOW_PRIVATE_WEBHOOKS=true allows loopback and private destinations in local tests.
 
 # ---------------------------------------------------------------------------
 # Chains. `id` is your name for the chain; `family` picks the adapter.

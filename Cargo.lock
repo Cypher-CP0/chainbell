@@ -192,6 +192,7 @@ dependencies = [
  "hmac",
  "rand 0.8.8",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -201,6 +202,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
