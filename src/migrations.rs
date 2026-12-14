@@ -34,7 +34,8 @@ pub(crate) fn migrate(conn: &mut Connection, secrets: &Secrets) -> Result<()> {
     }
 
     let check: Vec<u8> = tx.query_row("SELECT value FROM meta WHERE key=?1", [KEY_CHECK], |r| r.get(0))?;
-    ensure!(secrets.open(KEY_CHECK, check)? == KEY_CHECK, "invalid webhook encryption key");
+    let key_message = "CHAINBELL_ENCRYPTION_KEY does not match this database";
+    ensure!(secrets.open(KEY_CHECK, check).context(key_message)? == KEY_CHECK, key_message);
     let cleanup: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)", [CLEANUP], |r| r.get(0))?;
     tx.commit()?;
     if cleanup {
@@ -43,6 +44,9 @@ pub(crate) fn migrate(conn: &mut Connection, secrets: &Secrets) -> Result<()> {
         conn.pragma_update(None, "journal_mode", "DELETE")?;
         conn.execute_batch("VACUUM")?;
         conn.execute("DELETE FROM meta WHERE key=?1", [CLEANUP])?;
+    }
+    if current < LATEST {
+        tracing::info!(from = current, to = LATEST, "database schema migration complete");
     }
     Ok(())
 }

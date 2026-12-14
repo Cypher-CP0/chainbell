@@ -1,47 +1,67 @@
 #!/usr/bin/env python3
-"""A minimal chainbell webhook receiver, standard library only.
+"""Verify and log chainbell webhooks using only the Python standard library.
 
-    python3 examples/receiver.py <signing-secret> [port]
-
-Verifies each request's signature, rejects stale timestamps, ignores
-deliveries it has already seen, and prints the rest.
+Set CHAINBELL_WEBHOOK_SECRET in the environment, or pass a signing secret as
+the first argument. Use --log to keep a JSONL record of all signed deliveries.
 """
+import argparse
 import hashlib
 import hmac
 import json
-import sys
+import os
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
-SECRET = sys.argv[1] if len(sys.argv) > 1 else sys.exit(__doc__)
-PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 9000
 TOLERANCE_SECS = 300
-seen = set()  # use your database in production
 
 
-def verify(headers, body: bytes) -> bool:
+def verify(secret, headers, body):
     timestamp = headers.get("X-Chainbell-Timestamp", "")
     signature = headers.get("X-Chainbell-Signature", "")
-    if not timestamp.isdigit() or abs(time.time() - int(timestamp)) > TOLERANCE_SECS:
+    if not timestamp.isascii() or not timestamp.isdigit() or len(timestamp) > 16:
         return False
-    expected = hmac.new(SECRET.encode(), timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+    if abs(time.time() - int(timestamp)) > TOLERANCE_SECS:
+        return False
+    expected = hmac.new(secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(signature, "v1=" + expected)
+
+
+class Receiver(ThreadingHTTPServer):
+    def __init__(self, address, secret, output):
+        super().__init__(address, Handler)
+        self.secret = secret
+        self.output = output
+        self.lock = threading.Lock()
+        self.seen = set()  # Use persistent deduplication in production.
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        if not verify(self.headers, body):
-            self.send_response(401)
-            self.end_headers()
-            print("rejected: bad signature or stale timestamp", flush=True)
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if not verify(self.server.secret, self.headers, body):
+            self.send_error(401, "Bad signature or stale timestamp")
             return
+
         msg = json.loads(body)
-        # Deliveries are at-least-once: the id is stable across retries.
-        if msg["id"] not in seen:
-            seen.add(msg["id"])
-            event = msg.get("event") or {}
-            print(msg["type"], event.get("chain", ""), event.get("kind", ""), json.dumps(event.get("data")), flush=True)
+        event = msg.get("event") or {}
+        with self.server.lock:
+            duplicate = msg["id"] in self.server.seen
+            if self.server.output:
+                record = {
+                    "received_at": datetime.now(timezone.utc).isoformat(),
+                    "delivery_id": msg["id"],
+                    "type": msg["type"],
+                    "event_id": event.get("id"),
+                    "duplicate": duplicate,
+                }
+                self.server.output.write(json.dumps(record) + "\n")
+                self.server.output.flush()
+            if not duplicate:
+                self.server.seen.add(msg["id"])
+                print(msg["type"], event.get("chain", ""), event.get("kind", ""), flush=True)
         self.send_response(200)
         self.end_headers()
 
@@ -49,6 +69,23 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("secret", nargs="?", default=os.environ.get("CHAINBELL_WEBHOOK_SECRET"))
+    parser.add_argument("port", nargs="?", type=int, default=9000)
+    parser.add_argument("--log", type=Path, help="Append signed delivery metadata to a JSONL file")
+    args = parser.parse_args()
+    if not args.secret:
+        parser.error("set CHAINBELL_WEBHOOK_SECRET or pass a signing secret")
+
+    print(f"listening on port {args.port}", flush=True)
+    if args.log:
+        with args.log.open("a", encoding="utf-8") as output, Receiver(("0.0.0.0", args.port), args.secret, output) as receiver:
+            receiver.serve_forever()
+    else:
+        with Receiver(("0.0.0.0", args.port), args.secret, None) as receiver:
+            receiver.serve_forever()
+
+
 if __name__ == "__main__":
-    print(f"listening on http://0.0.0.0:{PORT}", flush=True)
-    HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    main()

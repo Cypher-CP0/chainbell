@@ -63,6 +63,7 @@ async fn retracts_a_delivered_transfer_after_replacing_an_anvil_block() {
 
     tick(&h.db, "anvil", adapter.as_ref()).await.unwrap();
     let snapshot = rpc.call("evm_snapshot", json!([])).await.unwrap();
+    println!("anvil: snapshot taken before the first transfer");
     let tx = rpc.call("eth_sendTransaction", json!([{"from": accounts[0], "to": accounts[1], "value": "0x1"}])).await.unwrap();
     rpc.call("evm_mine", json!([])).await.unwrap();
     let receipt = rpc.call("eth_getTransactionReceipt", json!([tx])).await.unwrap();
@@ -72,22 +73,37 @@ async fn retracts_a_delivered_transfer_after_replacing_an_anvil_block() {
     let included = receiver.bodies().pop().unwrap();
     assert_eq!(included["type"], "event.included");
     assert_eq!(included["event"]["tx_hash"], tx);
+    println!("receiver: event.included   1 wei");
 
     assert_eq!(rpc.call("evm_revert", json!([snapshot])).await.unwrap(), true);
-    let other_tx = rpc.call("eth_sendTransaction", json!([{"from": accounts[0], "to": accounts[2], "value": "0x2"}])).await.unwrap();
+    println!("anvil: reverted the snapshot and mined a replacement transfer");
+    let other_tx = rpc.call("eth_sendTransaction", json!([{"from": accounts[0], "to": accounts[1], "value": "0x2"}])).await.unwrap();
     rpc.call("evm_mine", json!([])).await.unwrap();
     assert_eq!(rpc.call("eth_getTransactionReceipt", json!([other_tx])).await.unwrap()["status"], "0x1");
     let replacement = rpc.call("eth_getBlockByNumber", json!(["latest", false])).await.unwrap();
     assert_ne!(replacement["hash"], included["event"]["block_hash"]);
     tick(&h.db, "anvil", adapter.as_ref()).await.unwrap();
-    assert_eq!(h.deliverer.drain_once().await.unwrap(), 1);
+    assert_eq!(h.deliverer.drain_once().await.unwrap(), 2);
 
     let bodies = receiver.bodies();
-    assert_eq!(bodies.len(), 2);
-    assert_eq!(bodies[1]["type"], "event.reorged");
-    assert_eq!(bodies[1]["subscription_id"], id);
-    assert_eq!(bodies[1]["event"]["id"], included["event"]["id"]);
+    let retracted = bodies.iter().find(|body| body["type"] == "event.reorged").unwrap();
+    assert_eq!(retracted["subscription_id"], id);
+    assert_eq!(retracted["event"]["id"], included["event"]["id"]);
+    println!("receiver: event.reorged    1 wei");
+
+    let replacement = bodies.iter().find(|body| body["type"] == "event.included" && body["event"]["tx_hash"] == other_tx).unwrap();
+    assert_ne!(replacement["event"]["id"], included["event"]["id"]);
+    assert_eq!(replacement["event"]["data"]["amount"], "2");
+    println!("receiver: event.included   2 wei");
+
+    rpc.call("anvil_mine", json!(["0x7"])).await.unwrap();
+    tick(&h.db, "anvil", adapter.as_ref()).await.unwrap();
+    assert_eq!(h.deliverer.drain_once().await.unwrap(), 1);
+    let confirmed = receiver.bodies().pop().unwrap();
+    assert_eq!(confirmed["type"], "event.confirmed");
+    assert_eq!(confirmed["event"]["id"], replacement["event"]["id"]);
     assert_eq!(receiver.bad_signatures(), 0);
+    println!("receiver: event.confirmed  2 wei");
     tick(&h.db, "anvil", adapter.as_ref()).await.unwrap();
     assert_eq!(h.deliverer.drain_once().await.unwrap(), 0);
 }

@@ -1,0 +1,6 @@
+services:
+  chainbell:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      ALLOW_PRIVATE_WEBHOOKS: "true"

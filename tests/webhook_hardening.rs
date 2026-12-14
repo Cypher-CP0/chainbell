@@ -1,6 +1,6 @@
 mod common;
 
-use axum::{Router, routing::post};
+use axum::{Router, response::Redirect, routing::post};
 use chainbell::{
     adapter::{ChainAdapter, evm::EvmAdapter},
     config::DeliveryConfig,
@@ -30,6 +30,9 @@ async fn private_addresses_fail_at_creation_and_send() {
             "http://169.254.169.254/hook",
             "http://[::1]/hook",
             "http://[::ffff:127.0.0.1]/hook",
+            "http://[::ffff:10.0.0.1]/hook",
+            "http://0.0.0.0/hook",
+            "http://2130706433/hook",
             "http://localhost/hook",
             hook.as_str(),
         ],
@@ -47,6 +50,7 @@ async fn private_addresses_fail_at_creation_and_send() {
             )
             .await;
         assert_eq!(status, 400, "{url}: {body}");
+        assert!(body["error"].as_str().unwrap().contains("ALLOW_PRIVATE_WEBHOOKS"), "{url}: {body}");
     }
     for url in tests {
         assert!(!deliverer.send(url, SECRET, &body).await.ok(), "{url}");
@@ -55,6 +59,21 @@ async fn private_addresses_fail_at_creation_and_send() {
     assert_eq!(receiver.bad_signatures(), 0);
     let local = Deliverer::new(h.db.clone(), DeliveryConfig { allow_private_webhooks: true, ..DeliveryConfig::default() }).unwrap();
     assert!(local.send(&hook, SECRET, &body).await.ok());
+}
+
+#[tokio::test]
+async fn webhook_redirects_are_never_followed() {
+    let (receiver, target) = Receiver::start().await;
+    receiver.set_secret(SECRET);
+    let redirect = common::serve(Router::new().route("/", post(move || async move { Redirect::temporary(&target) }))).await;
+    let db = Db::open(":memory:").unwrap();
+    let deliverer = Deliverer::new(db, DeliveryConfig { allow_private_webhooks: true, ..DeliveryConfig::default() }).unwrap();
+    let result = deliverer.send(&redirect, SECRET, &payload("test", "ping", "sub", 0, None)).await;
+
+    assert_eq!(result.status, Some(307));
+    assert!(!result.ok());
+    assert!(receiver.bodies().is_empty());
+    assert_eq!(receiver.bad_signatures(), 0);
 }
 
 #[tokio::test]

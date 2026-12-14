@@ -9,12 +9,12 @@ pub(crate) struct Secrets(Arc<LessSafeKey>);
 impl Secrets {
     pub(crate) fn from_env() -> Result<Self> {
         let key = std::env::var("CHAINBELL_ENCRYPTION_KEY").context("set CHAINBELL_ENCRYPTION_KEY to a random 32-byte key encoded as 64 hex characters")?;
-        let bytes = hex::decode(key.trim()).context("CHAINBELL_ENCRYPTION_KEY must be hex")?;
+        let bytes = hex::decode(key.trim()).map_err(|_| anyhow!("CHAINBELL_ENCRYPTION_KEY must be hex"))?;
         Self::new(&bytes)
     }
 
     pub(crate) fn new(bytes: &[u8]) -> Result<Self> {
-        let key = UnboundKey::new(&AES_256_GCM, bytes).map_err(|_| anyhow!("encryption key must contain exactly 32 bytes"))?;
+        let key = UnboundKey::new(&AES_256_GCM, bytes).map_err(|_| anyhow!("CHAINBELL_ENCRYPTION_KEY must contain exactly 32 bytes"))?;
         Ok(Self(Arc::new(LessSafeKey::new(key))))
     }
 

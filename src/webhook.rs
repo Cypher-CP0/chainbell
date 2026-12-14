@@ -19,7 +19,7 @@ pub(crate) fn check_ip(ip: IpAddr) -> Result<()> {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or_else(|| public_v6(ip), public_v4),
     };
-    ensure!(allowed, "webhook destination must use a public IP address");
+    ensure!(allowed, "webhook destination must use a public IP address (set ALLOW_PRIVATE_WEBHOOKS=true only for local development)");
     Ok(())
 }
 

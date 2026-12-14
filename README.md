@@ -9,9 +9,33 @@ You tell it what to watch ("USDC sent to this address on Base", "any token arriv
 - **Reliable delivery.** At-least-once, HMAC-signed, exponential backoff over roughly a day, stable delivery ids for deduplication, manual replay.
 - **No vendor.** Bring your own RPC endpoints, with automatic failover between them. State is a single file on a volume.
 
-> **Status: v0.1.** The EVM and Solana adapters are covered by end-to-end tests against simulated nodes (reorgs, finality, dropped transactions, downtime catch-up). Run it against your own endpoints on a testnet before trusting it with money.
+The EVM and Solana adapters have integration tests for reorgs, finality, and restart recovery. The [Anvil reorg test](tests/anvil_reorg.rs) runs against a local EVM node in CI.
+
+## Anvil reorg demo
+
+![Terminal replay of the local Anvil test showing inclusion, retraction, and confirmation](docs/anvil-reorg.gif)
+
+The [integration test](tests/anvil_reorg.rs) mines a transfer, reverts to a snapshot, and confirms a different transfer on the replacement block.
+
+## Benchmark
+
+Five release-mode runs at [`476dbdd`](https://github.com/Cypher-CP0/chainbell/commit/476dbdd), on an Intel Core i5-12500H in Docker Desktop on WSL2 Linux with 11.7 GiB of memory visible to Linux. The test uses one subscription, a simulated EVM RPC server, in-memory SQLite, and a local HTTP receiver with a two-delivery per-host limit. The results describe this local workload.
+
+| Metric | Median (range) |
+| --- | ---: |
+| Catch-up throughput, 10,000 blocks | 142,988 (119,214–195,772) blocks/s |
+| Signed webhook throughput, 1,000 deliveries per run | 983 (862–1,112) webhooks/s |
+| Poll-to-webhook latency, p50 | 14.1 (12.6–15.7) ms |
+| Poll-to-webhook latency, p99 | 29.5 (24.0–33.4) ms |
+| Peak RSS of the full test process | 21.9 (21.4–21.9) MiB |
+
+```bash
+cargo test --locked --release --test evm_flow benchmark_evm_catch_up_and_webhook_latency -- --ignored --nocapture
+```
 
 ## Quick start
+
+Generate a 32-byte encryption key once with `openssl rand -hex 32`. Store it as `CHAINBELL_ENCRYPTION_KEY` in your environment, a protected and git-ignored `.env` file, or a secret manager. Keep the same key across restarts.
 
 ```bash
 docker compose up -d
@@ -22,8 +46,10 @@ or without compose:
 
 ```bash
 docker build -t chainbell .
-docker run -d -p 8080:8080 -v chainbell-data:/data chainbell
+docker run -d -p 127.0.0.1:8080:8080 -e CHAINBELL_ENCRYPTION_KEY -v chainbell-data:/data chainbell
 ```
+
+For the standalone Docker command, export the key in your shell first. Compose publishes the API on the host loopback interface by default.
 
 With no config file it watches Ethereum, Base, Polygon and Solana through public, rate-limited endpoints. That is enough to try it; see [Configuration](#configuration) for real use.
 
@@ -46,13 +72,33 @@ curl -X POST localhost:8080/v1/subscriptions \
   }'
 ```
 
-The response contains a `secret` (shown only this once) for verifying signatures. Check your endpoint is reachable and verifying correctly:
+The response contains a `secret` (returned on creation or rotation) for verifying signatures. Check your endpoint is reachable and verifying correctly:
 
 ```bash
 curl -X POST localhost:8080/v1/subscriptions/sub_.../test -H "Authorization: Bearer $KEY"
 ```
 
-`examples/receiver.py` is a complete receiver in 50 lines of standard-library Python.
+[`examples/receiver.py`](examples/receiver.py) verifies signatures, rejects stale requests, and deduplicates by delivery ID within the running process.
+
+## Upgrading from v0.1.0
+
+1. Stop the old service so SQLite can finish writing. Review `storage.retention_days` before starting the new service, since the retention sweep can remove older settled events. Save a backup of the **whole data volume**, including any WAL files. Keep this backup private because v0.1.0 stored signing secrets in plaintext.
+2. Generate and back up a persistent `CHAINBELL_ENCRYPTION_KEY` separately from the database and its backups. Rehearse the upgrade on a copy of the volume with test endpoints.
+3. Start v0.2.0 with the same volume and the key. It runs migrations at startup, encrypts existing webhook signing secrets, and retains subscriptions, cursors, events, and delivery history. The startup log reports the schema migration. Check the health endpoint and send a signed test ping with an existing subscription.
+4. To roll back, stop v0.2.0 and restore the pre-upgrade volume backup before starting v0.1.0.
+
+Keep the key out of the data volume, the image, and Git. A file-backed database requires its original key to start. If the key is lost, the subscription records still exist in SQLite but the old signing secrets cannot be recovered. Restore the key from its separate backup if available. Otherwise, recover the non-secret subscription settings from a private copy of the database, recreate the subscriptions in a fresh database with a new key, and update every receiver with its new signing secret. `rotate-secret` changes a subscription's secret after the service starts. See [Security](SECURITY.md) for the threat model.
+
+### Local development
+
+The standard Compose file rejects private, loopback, and link-local webhook targets. For a receiver on your development machine, run the example with a test secret in `CHAINBELL_WEBHOOK_SECRET` and use the development override:
+
+```bash
+python3 examples/receiver.py
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+```
+
+Use `http://host.docker.internal:9000/hook` as the subscription URL. The override sets `ALLOW_PRIVATE_WEBHOOKS=true`. Use it only for local development.
 
 ## What you can subscribe to
 
@@ -179,7 +225,7 @@ def verify(secret: str, headers, raw_body: bytes) -> bool:
 - **At-least-once.** Answer with any 2xx within the timeout (10 s by default). Anything else is retried after roughly 5 s, 15 s, 1 min, 5 min, 15 min, 1 h, 3 h, 6 h, 12 h, then marked `dead`.
 - **Deduplicate on `id`.** It is the same across retries of one delivery.
 - **Ordering is best-effort.** Retries can arrive out of order; use `block_number` and the stage if order matters.
-- **Downtime is covered.** The scan position is stored with the events in one transaction, so after a restart chainbell resumes where it stopped and catches up without gaps or repeats.
+- **Downtime is covered.** The scan position is stored with the events in one transaction, so after a restart chainbell resumes from the last committed cursor. If it stops after a receiver accepts a delivery and before SQLite records that acknowledgement, the receiver may see that delivery ID again.
 - Dead deliveries can be replayed: `POST /v1/deliveries/{id}/retry`.
 
 ## Configuration
@@ -208,13 +254,17 @@ commitment = "confirmed"           # or "finalized"
 
 | Env var | Purpose |
 |---|---|
+| `CHAINBELL_ENCRYPTION_KEY` | Required for file-backed storage. A persistent 32-byte key as 64 hexadecimal characters. |
+| `ALLOW_PRIVATE_WEBHOOKS` | Defaults to false. Enable only when developing with a private webhook receiver. |
 | `CHAINBELL_API_KEY` | API bearer token. If unset, one is generated, stored, and logged once. |
 | `CHAINBELL_CONFIG` | Config path. Default: `./chainbell.toml`, then `/etc/chainbell/chainbell.toml`, then built-in defaults. |
 | `CHAINBELL_DB` | Database path. `/data/chainbell.db` in the image. |
 | `CHAINBELL_BIND` | Listen address. `0.0.0.0:8080` in the image. |
 | `RUST_LOG` | Log level, e.g. `debug`. |
 
-EVM options: `confirmations` (12), `reorg_depth` (64, always kept above `confirmations`), `max_block_range` (100 blocks per `eth_getLogs` while catching up).
+EVM options: `confirmations` (12), `reorg_depth` (64, always kept above `confirmations`), `max_block_range` (up to 100 blocks per `eth_getLogs` while catching up). The adapter shrinks the request range when an RPC provider rejects its range or result size.
+
+Delivery options in `[delivery]` include `per_host_concurrency` (2 by default) and `auto_pause_after_secs` (21,600 by default, or 0 to disable). Auto-paused endpoints retain queued work. Resuming a subscription clears the automatic pause for that endpoint.
 
 ## API
 
@@ -223,15 +273,39 @@ All `/v1` routes need `Authorization: Bearer <key>`.
 | Method | Path | |
 |---|---|---|
 | `GET` | `/healthz` | Liveness, no auth |
+| `GET` | `/metrics` | Prometheus metrics for chain lag, ingestion, RPC errors, and webhook delivery, no auth |
 | `GET` | `/v1/chains` | Configured chains, head, final height, last error |
 | `POST` | `/v1/subscriptions` | Create; returns the signing secret once |
 | `GET` | `/v1/subscriptions` | List (`?chain=`) |
 | `GET` `DELETE` | `/v1/subscriptions/{id}` | Fetch, delete |
 | `POST` | `/v1/subscriptions/{id}/pause` · `/resume` | Stop and restart matching and delivery |
 | `POST` | `/v1/subscriptions/{id}/test` | Send a signed `ping` and report the result |
+| `POST` | `/v1/subscriptions/{id}/rotate-secret` | Replace the signing secret and return the new value once |
 | `GET` | `/v1/events` | Recent events (`?chain=`, `?subscription_id=`, `?limit=`) |
 | `GET` | `/v1/deliveries` | Delivery log (`?subscription_id=`, `?status=pending\|delivered\|dead\|cancelled`) |
 | `POST` | `/v1/deliveries/{id}/retry` | Re-queue a dead or pending delivery |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    RPC[(RPC endpoints)] --> Adapter[Chain adapter]
+    Adapter -->|Events, retractions, and cursor| DB[(SQLite)]
+    DB --> Settlement[Finality and reorg settlement]
+    Settlement --> DB
+    DB --> Delivery[Delivery workers]
+    Delivery -->|HMAC-signed webhook| Receiver[Webhook receiver]
+    API[REST API] --> DB
+```
+
+### Design decisions
+
+- **Deterministic event IDs.** An adapter derives the same event ID when it scans the same chain occurrence again. SQLite uses those IDs to avoid creating duplicate event records and delivery jobs after a restart.
+- **Atomic cursor updates.** The poll commits events, retractions, queued webhook jobs, and the scan cursor in one transaction. Restarting from the stored cursor therefore sees all of that poll's work or reprocesses it.
+- **Finality by chain family.** EVM tracks recent block hashes and walks back on a reorg. Solana checks per-transaction status. Both adapters report the same event lifecycle, so receivers can handle inclusion, confirmation, and retraction consistently.
+- **Reorgs during delivery.** A reorg can occur while a worker is waiting for the receiver to answer. When the worker records that attempt, it checks the event again and queues a retraction if the receiver may have seen it.
+- **At-least-once delivery.** A receiver can accept a webhook before chainbell records the acknowledgement. Retries reuse the delivery ID so the receiver can process it idempotently.
+- **One SQLite database.** An embedded database keeps deployments small and lets the scanner and delivery queue share a transaction boundary. Multiple writers would require a shared store and coordination for delivery ownership.
 
 ## Chain support
 
@@ -241,28 +315,27 @@ All `/v1` routes need `Authorization: Bearer <key>`.
 | `solana` | Solana and SVM forks that keep its RPC | Built in |
 | Bitcoin-style (BTC, LTC, DOGE), Cosmos SDK, Move (Sui, Aptos), Tron, TON, NEAR, Substrate, Starknet | | Not yet: one adapter each, see [docs/ADAPTERS.md](docs/ADAPTERS.md) |
 
-## Things to know
+## Known limitations
 
 - **EVM native transfers are top-level only.** ETH moved by a contract mid-transaction (an "internal transfer") emits no log and is not seen. Catching those needs a tracing endpoint.
 - **EVM native subscriptions cost more RPC.** They read full blocks instead of filtered logs.
 - **Solana follows addresses, not blocks.** Token subscriptions need a wallet in `from` or `to`; a mint on its own cannot be followed efficiently on public RPC.
 - **Solana counterparties are best-effort.** Transfers are derived from balance changes, so `amount` is exact whatever program moved the funds, but the other party is only filled in when it is unambiguous.
-- **Webhook targets are not restricted.** Whoever holds the API key can make chainbell POST to any URL it can reach, including your internal network. Keep the key private and the API port off the public internet.
-- **Single node.** SQLite keeps this to one instance. Fine for thousands of subscriptions; not a multi-region service.
+- **Single node.** Each SQLite database is intended for one chainbell instance.
 
 ## Roadmap
 
 - Backfill from a past block (`from_block`) per subscription
 - More chain families (Bitcoin-style first)
 - Postgres storage for multi-instance deployments
-- Prometheus metrics
+- Storage encryption key rotation
 - WebSocket subscriptions where the endpoint supports them, for lower latency
 
 ## Development
 
 ```bash
 cargo test      # unit tests plus end-to-end tests against mock EVM and Solana nodes
-cargo run       # uses ./chainbell.toml if present
+cargo run       # set CHAINBELL_ENCRYPTION_KEY for file-backed storage
 ```
 
 MIT licensed.
