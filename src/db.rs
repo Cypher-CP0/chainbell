@@ -367,7 +367,15 @@ impl Db {
                     final_height=excluded.final_height, last_error=NULL, updated_at=excluded.updated_at,
                     last_processed=COALESCE(excluded.last_processed, chains.last_processed),
                     events_ingested=chains.events_ingested+excluded.events_ingested",
-                params![chain, out.cursor.to_string(), out.head, out.final_height, ts, out.last_processed, stats.new_events],
+                params![
+                    chain,
+                    out.cursor.to_string(),
+                    i64::try_from(out.head)?,
+                    i64::try_from(out.final_height)?,
+                    ts,
+                    out.last_processed.map(i64::try_from).transpose()?,
+                    i64::try_from(stats.new_events)?
+                ],
             )?;
             tx.commit()?;
             Ok(stats)
@@ -603,8 +611,8 @@ impl Db {
                         final_height: r.get::<_, i64>(2)? as u64,
                         last_error: r.get(3)?,
                         updated_at: r.get(4)?,
-                        last_processed: r.get(5)?,
-                        events_ingested: r.get(6)?,
+                        last_processed: r.get::<_, Option<i64>>(5)?.map(|height| height as u64),
+                        events_ingested: r.get::<_, i64>(6)? as u64,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -613,7 +621,7 @@ impl Db {
         .await
     }
 
-    pub(crate) async fn delivery_counts(&self) -> Result<HashMap<String, u64>> {
+    pub(crate) async fn delivery_counts(&self) -> Result<HashMap<String, i64>> {
         self.run(|c| {
             let mut stmt = c.prepare("SELECT status, COUNT(*) FROM deliveries GROUP BY status")?;
             Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
