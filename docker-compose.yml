@@ -9,6 +9,9 @@ services:
     environment:
       # Leave empty to have a key generated and printed in the logs on first start.
       CHAINBELL_API_KEY: ${CHAINBELL_API_KEY:-}
+      # Generate once with openssl rand -hex 32 and keep the same key across restarts.
+      CHAINBELL_ENCRYPTION_KEY: ${CHAINBELL_ENCRYPTION_KEY:?set CHAINBELL_ENCRYPTION_KEY}
+      ALLOW_PRIVATE_WEBHOOKS: ${ALLOW_PRIVATE_WEBHOOKS:-false}
       # Referenced from chainbell.toml as ${ALCHEMY_KEY}, ${HELIUS_KEY}, ...
       # ALCHEMY_KEY: ${ALCHEMY_KEY}
     volumes:

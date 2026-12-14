@@ -103,6 +103,8 @@ pub struct PollOutput {
     pub orphaned_blocks: Vec<String>,
     /// Current chain head.
     pub head: u64,
+    /// Height through which the current poll has finished scanning, when known.
+    pub last_processed: Option<u64>,
     /// Everything at or below this height is final.
     pub final_height: u64,
     /// Opaque adapter state, persisted atomically with the events.

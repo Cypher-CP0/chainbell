@@ -15,6 +15,7 @@ use chainbell::delivery::{Deliverer, sign};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub const API_KEY: &str = "test-key";
 
@@ -29,6 +30,7 @@ pub async fn serve(router: Router) -> String {
 pub struct ReceiverState {
     /// Every webhook body received with a valid signature, in arrival order.
     pub received: Vec<Value>,
+    pub received_at: Vec<Instant>,
     /// Requests whose signature did not verify.
     pub bad_signatures: usize,
     /// Answer 500 to this many requests before starting to accept.
@@ -92,6 +94,7 @@ async fn receive(State(r): State<Receiver>, headers: HeaderMap, body: Bytes) -> 
         st.fail_next -= 1;
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
+    st.received_at.push(Instant::now());
     st.received.push(serde_json::from_slice(&body).unwrap());
     StatusCode::OK
 }
@@ -106,7 +109,15 @@ pub struct Harness {
 impl Harness {
     pub async fn start(adapters: Vec<(&str, Arc<dyn ChainAdapter>)>) -> Harness {
         let db = Db::open(":memory:").unwrap();
-        let deliverer = Deliverer::new(db.clone(), DeliveryConfig { timeout_secs: 5, max_attempts: 3, concurrency: 4 }).unwrap();
+        let deliverer = Deliverer::new(
+            db.clone(),
+            DeliveryConfig { timeout_secs: 5, max_attempts: 3, concurrency: 4, allow_private_webhooks: true, ..DeliveryConfig::default() },
+        )
+        .unwrap();
+        Self::start_with(db, deliverer, adapters).await
+    }
+
+    pub async fn start_with(db: Db, deliverer: Deliverer, adapters: Vec<(&str, Arc<dyn ChainAdapter>)>) -> Harness {
         let adapters: BTreeMap<String, Arc<dyn ChainAdapter>> = adapters.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         let state = AppState { db: db.clone(), adapters: Arc::new(adapters), api_key: Arc::new(API_KEY.to_string()), deliverer: deliverer.clone() };
         let api = serve(api::router(state)).await;

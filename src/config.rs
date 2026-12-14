@@ -54,11 +54,17 @@ pub struct DeliveryConfig {
     pub timeout_secs: u64,
     pub max_attempts: u32,
     pub concurrency: usize,
+    /// Concurrent deliveries per hostname, shared by every subscription.
+    pub per_host_concurrency: usize,
+    /// Continuous failure before the endpoint is paused. Zero disables auto-pause.
+    pub auto_pause_after_secs: u64,
+    #[serde(skip)]
+    pub allow_private_webhooks: bool,
 }
 
 impl Default for DeliveryConfig {
     fn default() -> Self {
-        Self { timeout_secs: 10, max_attempts: 10, concurrency: 16 }
+        Self { timeout_secs: 10, max_attempts: 10, concurrency: 16, per_host_concurrency: 2, auto_pause_after_secs: 21_600, allow_private_webhooks: false }
     }
 }
 
@@ -144,6 +150,7 @@ impl Config {
     }
 
     fn apply_env(&mut self) {
+        self.delivery.allow_private_webhooks = std::env::var("ALLOW_PRIVATE_WEBHOOKS").is_ok_and(|v| v.eq_ignore_ascii_case("true"));
         if let Ok(v) = std::env::var("CHAINBELL_BIND") {
             self.server.bind = v;
         }

@@ -13,6 +13,7 @@ use chainbell::rpc::RpcClient;
 use common::{Harness, Receiver};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 
 const ME: &str = "0x00000000000000000000000000000000000000aa";
 const OTHER: &str = "0x00000000000000000000000000000000000000bb";
@@ -33,7 +34,20 @@ struct MockBlock {
 
 /// A tiny canonical chain, indexed by height, that tests can mine and reorg.
 #[derive(Clone, Default)]
-struct Chain(Arc<Mutex<Vec<MockBlock>>>);
+struct Chain(Arc<Mutex<Vec<MockBlock>>>, Arc<Mutex<LogCap>>);
+
+#[derive(Default)]
+struct LogCap {
+    width: Option<usize>,
+    attempted: Vec<usize>,
+    pause_next: Option<Arc<PollGate>>,
+}
+
+#[derive(Default)]
+struct PollGate {
+    entered: Notify,
+    release: Notify,
+}
 
 impl Chain {
     /// Append a block. `salt` makes the hash differ between forks.
@@ -93,6 +107,13 @@ fn log_matches(filter: &Value, log: &Value) -> bool {
 }
 
 async fn rpc(State(chain): State<Chain>, Json(req): Json<Value>) -> Json<Value> {
+    if req["method"] == "eth_getLogs" {
+        let gate = chain.1.lock().unwrap().pause_next.take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+    }
     let c = chain.0.lock().unwrap();
     let num = |v: &Value| u64::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
     let result = match req["method"].as_str().unwrap() {
@@ -111,15 +132,13 @@ async fn rpc(State(chain): State<Chain>, Json(req): Json<Value>) -> Json<Value> 
         "eth_getLogs" => {
             let f = &req["params"][0];
             let (from, to) = (num(&f["fromBlock"]) as usize, num(&f["toBlock"]) as usize);
-            json!(
-                c.iter()
-                    .enumerate()
-                    .filter(|(h, _)| *h >= from && *h <= to)
-                    .flat_map(|(_, b)| b.logs.iter())
-                    .filter(|l| log_matches(f, l))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            )
+            let mut cap = chain.1.lock().unwrap();
+            let width = to - from + 1;
+            cap.attempted.push(width);
+            if cap.width.is_some_and(|limit| width > limit) {
+                return Json(json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32005, "message": "block range limit exceeded"}}));
+            }
+            json!(c.iter().skip(from).take(to - from + 1).flat_map(|b| b.logs.iter()).filter(|l| log_matches(f, l)).cloned().collect::<Vec<_>>())
         }
         other => return Json(json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32601, "message": format!("no {other}")}})),
     };
@@ -357,4 +376,300 @@ async fn catches_up_after_downtime_without_missing_or_repeating() {
     // Restarting from the stored cursor replays nothing.
     tick(&h.db, "testnet", adapter.as_ref()).await.unwrap();
     assert_eq!(h.deliverer.drain_once().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn catches_up_through_provider_range_caps_and_exposes_metrics() {
+    let (chain, adapter, h, receiver, hook) = setup().await;
+    chain.1.lock().unwrap().width = Some(5);
+    h.subscribe(json!({
+        "chain": "testnet", "kind": "token_transfer", "filter": {"to": ME},
+        "webhook_url": hook, "secret": "whsec_test_secret_0123456789", "deliver_on": ["included"],
+    }))
+    .await;
+    tick(&h.db, "testnet", adapter.as_ref()).await.unwrap();
+
+    for _ in 0..27 {
+        let height = chain.mine("c");
+        chain.add_transfer(height, &format!("0xtx{height}"), ME, height);
+    }
+    assert!(tick(&h.db, "testnet", adapter.as_ref()).await.unwrap());
+    let scrape = || async {
+        let response = h.http.get(format!("{}/metrics", h.api)).send().await.unwrap().error_for_status().unwrap();
+        assert_eq!(response.headers()["content-type"], "text/plain; version=0.0.4; charset=utf-8");
+        response.text().await.unwrap()
+    };
+    let metrics = scrape().await;
+    assert!(metrics.contains("chainbell_chain_head_height{chain=\"testnet\"} 127\n"));
+    assert!(metrics.contains("chainbell_chain_last_processed_height{chain=\"testnet\"} 103\n"));
+    assert!(metrics.contains("chainbell_chain_lag_blocks{chain=\"testnet\"} 24\n"));
+
+    let mut caught_up = false;
+    for _ in 0..27 {
+        if !tick(&h.db, "testnet", adapter.as_ref()).await.unwrap() {
+            caught_up = true;
+            break;
+        }
+    }
+    assert!(caught_up);
+    assert_eq!(h.deliverer.drain_once().await.unwrap(), 27);
+    let mut heights: Vec<_> = receiver.bodies().iter().map(|v| v["event"]["block_number"].as_u64().unwrap()).collect();
+    heights.sort_unstable();
+    assert_eq!(heights, (101..=127).collect::<Vec<_>>());
+    assert_eq!(&chain.1.lock().unwrap().attempted[..5], &[27, 13, 6, 3, 4]);
+
+    let metrics = scrape().await;
+    for expected in [
+        "chainbell_chain_lag_blocks{chain=\"testnet\"} 0\n",
+        "chainbell_events_ingested_total{chain=\"testnet\"} 27\n",
+        "chainbell_deliveries{status=\"delivered\"} 27\n",
+        "chainbell_deliveries{status=\"dead\"} 0\n",
+        "chainbell_delivery_latency_seconds_bucket{le=\"+Inf\"} 27\n",
+        "chainbell_delivery_latency_seconds_count 27\n",
+    ] {
+        assert!(metrics.contains(expected), "missing {expected:?} in {metrics}");
+    }
+    let rpc_errors = |endpoint| {
+        let sample = format!("chainbell_rpc_errors_total{{chain=\"testnet\",endpoint=\"{endpoint}\"}} ");
+        metrics.lines().find_map(|line| line.strip_prefix(&sample)).unwrap().parse::<u64>().unwrap()
+    };
+    assert!(rpc_errors(0) > 0);
+    assert!(rpc_errors(1) >= 3);
+}
+
+#[tokio::test]
+async fn restarts_after_process_kill_mid_poll_without_missing_or_repeating_events() {
+    use std::net::TcpListener;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct TestDir(std::path::PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            for name in ["test.toml", "chainbell.db", "chainbell.db-shm", "chainbell.db-wal"] {
+                let _ = std::fs::remove_file(self.0.join(name));
+            }
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    let chain = Chain::default();
+    chain.mine("start");
+    let node = common::serve(Router::new().route("/", post(rpc)).with_state(chain.clone())).await;
+    let (receiver, hook) = Receiver::start().await;
+    let secret = "crash-test-webhook-signing-secret";
+    receiver.set_secret(secret);
+
+    let dir = TestDir(std::env::temp_dir().join(chainbell::model::random_id("chainbell-restart")));
+    std::fs::create_dir(&dir.0).unwrap();
+    let config = dir.0.join("test.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[[chains]]
+id = "testnet"
+family = "evm"
+rpc_urls = ["{node}"]
+poll_interval_ms = 200
+"#
+        ),
+    )
+    .unwrap();
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = reservation.local_addr().unwrap();
+    drop(reservation);
+    let launch = || {
+        Process(
+            Command::new(env!("CARGO_BIN_EXE_chainbell"))
+                .env("CHAINBELL_CONFIG", &config)
+                .env("CHAINBELL_DB", dir.0.join("chainbell.db"))
+                .env("CHAINBELL_BIND", addr.to_string())
+                .env("CHAINBELL_API_KEY", common::API_KEY)
+                .env("CHAINBELL_ENCRYPTION_KEY", "ab".repeat(32))
+                .env("ALLOW_PRIVATE_WEBHOOKS", "true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+    let get = |path: &str| http.get(format!("http://{addr}{path}")).bearer_auth(common::API_KEY);
+    let mut process = launch();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            assert!(process.0.try_wait().unwrap().is_none(), "chainbell exited before its first poll");
+            if let Ok(response) = get("/v1/chains").send().await
+                && response.json::<Value>().await.is_ok_and(|data| data["chains"][0]["head"] == 0)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("chainbell did not baseline the chain");
+
+    let created = http
+        .post(format!("http://{addr}/v1/subscriptions"))
+        .bearer_auth(common::API_KEY)
+        .json(&json!({
+            "chain": "testnet", "kind": "token_transfer", "filter": {"to": ME},
+            "webhook_url": hook, "secret": secret, "deliver_on": ["included"],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let deliveries = format!("/v1/deliveries?subscription_id={id}&status=delivered");
+    let wait_delivered = |expected: usize| {
+        let request = get(&deliveries);
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(response) = request.try_clone().unwrap().send().await
+                        && response
+                            .json::<Value>()
+                            .await
+                            .ok()
+                            .as_ref()
+                            .and_then(|data| data["deliveries"].as_array())
+                            .is_some_and(|rows| rows.len() == expected)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("missing committed webhook deliveries");
+        }
+    };
+    let first = chain.mine("stable");
+    chain.add_transfer(first, "0xfirst", ME, 1);
+    wait_delivered(1).await;
+
+    let gate = Arc::new(PollGate::default());
+    chain.1.lock().unwrap().pause_next = Some(gate.clone());
+    for n in 2..=3 {
+        let height = chain.mine("stable");
+        chain.add_transfer(height, &format!("0xtx{n}"), ME, n);
+    }
+    tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()).await.expect("chainbell did not begin the next poll");
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+    gate.release.notify_one();
+
+    let _restarted = launch();
+    wait_delivered(3).await;
+    let response = get("/v1/events").send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(response["events"].as_array().unwrap().len(), 3);
+    let mut blocks: Vec<_> = receiver.bodies().iter().map(|body| body["event"]["block_number"].as_u64().unwrap()).collect();
+    blocks.sort_unstable();
+    assert_eq!(blocks, [1, 2, 3]);
+    assert_eq!(receiver.bad_signatures(), 0);
+}
+
+#[tokio::test]
+#[ignore = "local performance benchmark"]
+async fn benchmark_evm_catch_up_and_webhook_latency() {
+    use std::time::Instant;
+
+    const CATCH_UP_BLOCKS: u64 = 10_000;
+    const BATCHES: u64 = 40;
+    const EVENTS_PER_BATCH: u64 = 25;
+    let chain = Chain::default();
+    chain.mine("a");
+    let node = common::serve(Router::new().route("/", post(rpc)).with_state(chain.clone())).await;
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(EvmAdapter::new("bench", RpcClient::new(vec![node]).unwrap(), 12, 64, 100));
+    let h = Harness::start(vec![("bench", adapter.clone())]).await;
+    let (receiver, hook) = Receiver::start().await;
+    let secret = "benchmark-webhook-signing-secret";
+    receiver.set_secret(secret);
+    h.subscribe(json!({
+        "chain": "bench", "kind": "token_transfer", "filter": {"to": ME},
+        "webhook_url": hook, "secret": secret, "deliver_on": ["included"],
+    }))
+    .await;
+    tick(&h.db, "bench", adapter.as_ref()).await.unwrap();
+
+    // One subscribed transfer per 100 blocks while catching up.
+    for block in 1..=CATCH_UP_BLOCKS {
+        chain.mine("a");
+        if block % 100 == 0 {
+            chain.add_transfer(block, &format!("0xtx{block}"), ME, block);
+        }
+    }
+    let start = Instant::now();
+    while tick(&h.db, "bench", adapter.as_ref()).await.unwrap() {}
+    let catch_up = start.elapsed();
+    assert_eq!(h.db.cursor("bench").await.unwrap().unwrap()["next"], CATCH_UP_BLOCKS + 1);
+    assert_eq!(h.deliverer.drain_once().await.unwrap() as u64, CATCH_UP_BLOCKS / 100);
+
+    // Measure from the start of each poll until the signed webhook arrives.
+    let mut latencies = Vec::with_capacity((BATCHES * EVENTS_PER_BATCH) as usize);
+    let sustained = Instant::now();
+    for _ in 0..BATCHES {
+        for _ in 0..EVENTS_PER_BATCH {
+            let block = chain.mine("a");
+            chain.add_transfer(block, &format!("0xtx{block}"), ME, block);
+        }
+        let before = receiver.0.lock().unwrap().received_at.len();
+        let poll_started = Instant::now();
+        assert!(!tick(&h.db, "bench", adapter.as_ref()).await.unwrap());
+        assert_eq!(h.deliverer.drain_once().await.unwrap() as u64, EVENTS_PER_BATCH);
+        latencies.extend(receiver.0.lock().unwrap().received_at[before..].iter().map(|time| time.duration_since(poll_started)));
+    }
+    let sustained_time = sustained.elapsed();
+    assert_eq!(receiver.bad_signatures(), 0);
+    assert_eq!(latencies.len() as u64, BATCHES * EVENTS_PER_BATCH);
+    latencies.sort_unstable();
+    let percentile_ms = |percentile: usize| latencies[(latencies.len() * percentile).div_ceil(100) - 1].as_secs_f64() * 1000.0;
+    println!(
+        "{}",
+        json!({
+            "storage": "in-memory SQLite with a mock EVM node and local HTTP receiver",
+            "catch_up_blocks": CATCH_UP_BLOCKS,
+            "catch_up_seconds": catch_up.as_secs_f64(),
+            "signed_deliveries": latencies.len(),
+            "events_per_second": latencies.len() as f64 / sustained_time.as_secs_f64(),
+            "poll_to_webhook_p50_ms": percentile_ms(50),
+            "poll_to_webhook_p99_ms": percentile_ms(99),
+            "peak_harness_rss_bytes": benchmark_peak_rss(),
+        })
+    );
+}
+
+fn benchmark_peak_rss() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let kb = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?.split_whitespace().next()?.parse::<u64>().ok()?;
+        Some(kb * 1024)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-Process -Id {}).PeakWorkingSet64", std::process::id())])
+            .output()
+            .ok()?;
+        std::str::from_utf8(&output.stdout).ok()?.trim().parse().ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    None
 }

@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
     tags: ["v*"]
   pull_request:
 
@@ -17,12 +17,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.5.1
+      - run: cargo test --locked --test anvil_reorg -- --ignored
+
+  dependency-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - run: cargo audit
+      - run: cargo deny --locked check bans sources
 
   # Pushing a tag like v0.1.0 publishes ghcr.io/<owner>/chainbell:0.1.0 and :latest,
   # which is what makes `docker run ghcr.io/<owner>/chainbell` work for everyone.
   image:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: [test, dependency-checks]
     runs-on: ubuntu-latest
     permissions:
       contents: read

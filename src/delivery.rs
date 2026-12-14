@@ -3,13 +3,16 @@
 use crate::config::DeliveryConfig;
 use crate::db::{Db, DeliveryJob};
 use crate::model::{ChainEvent, Stage, now};
-use futures::StreamExt;
+use crate::webhook;
+use futures::{StreamExt, stream::FuturesUnordered};
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::time::Duration;
-use tokio::sync::watch;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, watch};
 
 /// Seconds to wait after the n-th failed attempt (1-based). The last value repeats.
 const BACKOFF_SECS: [u64; 9] = [5, 15, 60, 300, 900, 3600, 10_800, 21_600, 43_200];
@@ -56,25 +59,49 @@ pub struct Deliverer {
     db: Db,
     http: reqwest::Client,
     cfg: DeliveryConfig,
+    worker: Arc<Mutex<()>>,
 }
 
 impl Deliverer {
     pub fn new(db: Db, cfg: DeliveryConfig) -> anyhow::Result<Self> {
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("chainbell/", env!("CARGO_PKG_VERSION")))
-            .build()?;
-        Ok(Self { db, http, cfg })
+            .no_proxy();
+        if !cfg.allow_private_webhooks {
+            http = http.dns_resolver(Arc::new(webhook::PublicDns)).pool_max_idle_per_host(0);
+        }
+        Ok(Self { db, http: http.build()?, cfg, worker: Arc::new(Mutex::new(())) })
+    }
+
+    pub async fn validate_url(&self, value: &str) -> anyhow::Result<reqwest::Url> {
+        let url = webhook::parse_url(value)?;
+        if !self.cfg.allow_private_webhooks {
+            tokio::time::timeout(Duration::from_secs(self.cfg.timeout_secs.max(1)), webhook::validate_host(&url))
+                .await
+                .map_err(|_| anyhow::anyhow!("webhook hostname lookup timed out"))??;
+        }
+        Ok(url)
     }
 
     /// POST one signed payload. Any 2xx counts as delivered.
     pub async fn send(&self, url: &str, secret: &str, body: &Value) -> SendResult {
+        let target = webhook::parse_url(url).and_then(|target| {
+            if !self.cfg.allow_private_webhooks {
+                webhook::check_literal(&target)?;
+            }
+            Ok(target)
+        });
+        let target = match target {
+            Ok(target) => target,
+            Err(e) => return SendResult { status: None, error: Some(e.to_string()) },
+        };
         let bytes = serde_json::to_vec(body).unwrap_or_default();
         let ts = now();
         let req = self
             .http
-            .post(url)
+            .post(target)
             .header("content-type", "application/json")
             .header("x-chainbell-delivery", body["id"].as_str().unwrap_or(""))
             .header("x-chainbell-timestamp", ts.to_string())
@@ -103,7 +130,9 @@ impl Deliverer {
             Stage::Reorged => "event.reorged",
         };
         let body = payload(&job.id, kind, &job.subscription_id, job.created_at, Some(&job.event));
+        let started = Instant::now();
         let res = self.send(&job.webhook_url, &job.secret, &body).await;
+        self.db.delivery_latency.lock().unwrap_or_else(|e| e.into_inner()).record(started.elapsed());
         let outcome = if res.ok() {
             self.db.mark_delivered(&job.id, res.status.unwrap_or(200)).await
         } else {
@@ -117,38 +146,73 @@ impl Deliverer {
             if retry_at.is_none() {
                 tracing::warn!(delivery = %job.id, subscription = %job.subscription_id, error = %err, "giving up on delivery");
             }
-            self.db.mark_failed(&job.id, res.status, &err, retry_at).await
+            let pause_after = i64::try_from(self.cfg.auto_pause_after_secs).unwrap_or(i64::MAX);
+            self.db.record_failed_attempt(&job.id, res.status, &err, retry_at, pause_after).await
         };
         if let Err(e) = outcome {
             tracing::error!(delivery = %job.id, error = %e, "could not record delivery result");
         }
     }
 
-    /// Send everything that is due right now. Returns how many were attempted.
+    /// Attempt up to one batch of currently due work.
     pub async fn drain_once(&self) -> anyhow::Result<usize> {
-        let jobs = self.db.due_deliveries(200).await?;
-        let n = jobs.len();
-        futures::stream::iter(jobs).for_each_concurrent(self.cfg.concurrency.max(1), |job| self.attempt(job)).await;
-        Ok(n)
+        let (_keep_open, shutdown) = watch::channel(false);
+        self.work(shutdown, Some(200)).await
+    }
+
+    async fn work(&self, mut shutdown: watch::Receiver<bool>, batch_limit: Option<usize>) -> anyhow::Result<usize> {
+        let _worker = self.worker.lock().await;
+        let concurrency = self.cfg.concurrency.max(1);
+        // Reserve at least one slot for a different host whenever there is room.
+        let per_host = self.cfg.per_host_concurrency.clamp(1, concurrency.saturating_sub(1).max(1));
+        let mut pending = FuturesUnordered::new();
+        let mut in_flight = HashMap::new();
+        let mut attempted = 0;
+        let mut closing = *shutdown.borrow();
+        let mut queue_error = None;
+
+        loop {
+            let budget = batch_limit.map_or(concurrency, |max| max - attempted);
+            let open = (concurrency - pending.len()).min(budget);
+            if !closing && open > 0 {
+                match self.db.delivery_window(open, per_host, &in_flight).await {
+                    Ok(jobs) => {
+                        for job in jobs {
+                            let id = job.id.clone();
+                            in_flight.insert(id.clone(), job.webhook_host.clone());
+                            pending.push(async move {
+                                self.attempt(job).await;
+                                id
+                            });
+                            attempted += 1;
+                        }
+                    }
+                    Err(e) => {
+                        queue_error = Some(e);
+                        closing = true;
+                    }
+                }
+            }
+            if pending.is_empty() && (closing || batch_limit.is_some()) {
+                return queue_error.map_or(Ok(attempted), Err);
+            }
+            tokio::select! {
+                Some(id) = pending.next() => { in_flight.remove(&id); }
+                _ = tokio::time::sleep(Duration::from_millis(500)), if !closing => {}
+                _ = shutdown.changed(), if !closing => { closing = true; }
+            }
+        }
     }
 
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
-        loop {
-            let idle = match self.drain_once().await {
-                Ok(n) => n == 0,
-                Err(e) => {
-                    tracing::error!(error = %e, "delivery loop error");
-                    true
-                }
-            };
-            if idle {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                    _ = shutdown.changed() => {}
-                }
+        while !*shutdown.borrow() {
+            match self.work(shutdown.clone(), None).await {
+                Ok(_) => return,
+                Err(e) => tracing::error!(error = %e, "delivery loop error"),
             }
-            if *shutdown.borrow() {
-                return;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = shutdown.changed() => {}
             }
         }
     }
