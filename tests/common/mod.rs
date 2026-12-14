@@ -15,6 +15,7 @@ use chainbell::delivery::{Deliverer, sign};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub const API_KEY: &str = "test-key";
 
@@ -29,6 +30,7 @@ pub async fn serve(router: Router) -> String {
 pub struct ReceiverState {
     /// Every webhook body received with a valid signature, in arrival order.
     pub received: Vec<Value>,
+    pub received_at: Vec<Instant>,
     /// Requests whose signature did not verify.
     pub bad_signatures: usize,
     /// Answer 500 to this many requests before starting to accept.
@@ -92,6 +94,7 @@ async fn receive(State(r): State<Receiver>, headers: HeaderMap, body: Bytes) -> 
         st.fail_next -= 1;
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
+    st.received_at.push(Instant::now());
     st.received.push(serde_json::from_slice(&body).unwrap());
     StatusCode::OK
 }

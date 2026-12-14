@@ -138,15 +138,7 @@ async fn rpc(State(chain): State<Chain>, Json(req): Json<Value>) -> Json<Value> 
             if cap.width.is_some_and(|limit| width > limit) {
                 return Json(json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32005, "message": "block range limit exceeded"}}));
             }
-            json!(
-                c.iter()
-                    .enumerate()
-                    .filter(|(h, _)| *h >= from && *h <= to)
-                    .flat_map(|(_, b)| b.logs.iter())
-                    .filter(|l| log_matches(f, l))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            )
+            json!(c.iter().skip(from).take(to - from + 1).flat_map(|b| b.logs.iter()).filter(|l| log_matches(f, l)).cloned().collect::<Vec<_>>())
         }
         other => return Json(json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32601, "message": format!("no {other}")}})),
     };
@@ -591,4 +583,93 @@ poll_interval_ms = 200
     blocks.sort_unstable();
     assert_eq!(blocks, [1, 2, 3]);
     assert_eq!(receiver.bad_signatures(), 0);
+}
+
+#[tokio::test]
+#[ignore = "local performance benchmark"]
+async fn benchmark_evm_catch_up_and_webhook_latency() {
+    use std::time::Instant;
+
+    const CATCH_UP_BLOCKS: u64 = 10_000;
+    const BATCHES: u64 = 40;
+    const EVENTS_PER_BATCH: u64 = 25;
+    let chain = Chain::default();
+    chain.mine("a");
+    let node = common::serve(Router::new().route("/", post(rpc)).with_state(chain.clone())).await;
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(EvmAdapter::new("bench", RpcClient::new(vec![node]).unwrap(), 12, 64, 100));
+    let h = Harness::start(vec![("bench", adapter.clone())]).await;
+    let (receiver, hook) = Receiver::start().await;
+    let secret = "benchmark-webhook-signing-secret";
+    receiver.set_secret(secret);
+    h.subscribe(json!({
+        "chain": "bench", "kind": "token_transfer", "filter": {"to": ME},
+        "webhook_url": hook, "secret": secret, "deliver_on": ["included"],
+    }))
+    .await;
+    tick(&h.db, "bench", adapter.as_ref()).await.unwrap();
+
+    // One subscribed transfer per 100 blocks while catching up.
+    for block in 1..=CATCH_UP_BLOCKS {
+        chain.mine("a");
+        if block % 100 == 0 {
+            chain.add_transfer(block, &format!("0xtx{block}"), ME, block);
+        }
+    }
+    let start = Instant::now();
+    while tick(&h.db, "bench", adapter.as_ref()).await.unwrap() {}
+    let catch_up = start.elapsed();
+    assert_eq!(h.db.cursor("bench").await.unwrap().unwrap()["next"], CATCH_UP_BLOCKS + 1);
+    assert_eq!(h.deliverer.drain_once().await.unwrap() as u64, CATCH_UP_BLOCKS / 100);
+
+    // Measure from the start of each poll until the signed webhook arrives.
+    let mut latencies = Vec::with_capacity((BATCHES * EVENTS_PER_BATCH) as usize);
+    let sustained = Instant::now();
+    for _ in 0..BATCHES {
+        for _ in 0..EVENTS_PER_BATCH {
+            let block = chain.mine("a");
+            chain.add_transfer(block, &format!("0xtx{block}"), ME, block);
+        }
+        let before = receiver.0.lock().unwrap().received_at.len();
+        let poll_started = Instant::now();
+        assert!(!tick(&h.db, "bench", adapter.as_ref()).await.unwrap());
+        assert_eq!(h.deliverer.drain_once().await.unwrap() as u64, EVENTS_PER_BATCH);
+        latencies.extend(receiver.0.lock().unwrap().received_at[before..].iter().map(|time| time.duration_since(poll_started)));
+    }
+    let sustained_time = sustained.elapsed();
+    assert_eq!(receiver.bad_signatures(), 0);
+    assert_eq!(latencies.len() as u64, BATCHES * EVENTS_PER_BATCH);
+    latencies.sort_unstable();
+    let percentile_ms = |percentile: usize| latencies[(latencies.len() * percentile).div_ceil(100) - 1].as_secs_f64() * 1000.0;
+    println!(
+        "{}",
+        json!({
+            "storage": "in-memory SQLite with a mock EVM node and local HTTP receiver",
+            "catch_up_blocks": CATCH_UP_BLOCKS,
+            "catch_up_seconds": catch_up.as_secs_f64(),
+            "signed_deliveries": latencies.len(),
+            "events_per_second": latencies.len() as f64 / sustained_time.as_secs_f64(),
+            "poll_to_webhook_p50_ms": percentile_ms(50),
+            "poll_to_webhook_p99_ms": percentile_ms(99),
+            "peak_harness_rss_bytes": benchmark_peak_rss(),
+        })
+    );
+}
+
+fn benchmark_peak_rss() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let kb = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?.split_whitespace().next()?.parse::<u64>().ok()?;
+        Some(kb * 1024)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-Process -Id {}).PeakWorkingSet64", std::process::id())])
+            .output()
+            .ok()?;
+        std::str::from_utf8(&output.stdout).ok()?.trim().parse().ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    None
 }
