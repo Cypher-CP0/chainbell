@@ -9,7 +9,7 @@ components:
   - name: chainbell
     required: true
     images:
-      - __CHAINBELL_IMAGE__
+      - name: __CHAINBELL_IMAGE__
     manifests:
       - name: chainbell
         namespace: chainbell
