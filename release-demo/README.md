@@ -1,6 +1,6 @@
 # Verify and deploy Chainbell with Zarf
 
-Choose a signed tag from [Chainbell Releases](https://github.com/Cypher-CP0/chainbell/releases). This walkthrough uses `v0.2.1` on Linux amd64. The packaged instance has persistent SQLite storage and exposes `/healthz` and `/metrics`. Its demo configuration has zero chains, so it starts without RPC endpoints. For chain ingestion and webhook delivery, configure services that your cluster can reach. [Chainbell configuration](../README.md#configuration)
+Choose a signed tag from [Chainbell Releases](https://github.com/Cypher-CP0/chainbell/releases). This walkthrough uses `v0.2.2` on Linux amd64. The packaged instance has persistent SQLite storage and exposes `/healthz` and `/metrics`. Its demo configuration has zero chains, so it starts without RPC endpoints. For chain ingestion and webhook delivery, configure services that your cluster can reach. [Chainbell configuration](../README.md#configuration)
 
 ## Stage the release while connected
 
@@ -12,7 +12,7 @@ Open a fresh directory and run the following in Bash. Run all subsequent blocks 
 ```bash
 set -euo pipefail
 REPO=Cypher-CP0/chainbell
-TAG=${TAG:-v0.2.1}
+TAG=${TAG:-v0.2.2}
 ZARF_VERSION=v1.1.0
 IMAGE=ghcr.io/cypher-cp0/chainbell
 PKG="zarf-package-chainbell-amd64-zarf-$TAG.tar.zst"

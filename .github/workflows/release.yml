@@ -15,8 +15,28 @@ jobs:
   checks:
     uses: ./.github/workflows/ci.yml
 
-  release:
+  build-amd64:
     needs: checks
+    uses: ./.github/workflows/release-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      runner: ubuntu-24.04
+      platform: linux/amd64
+
+  build-arm64:
+    needs: checks
+    uses: ./.github/workflows/release-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      runner: ubuntu-24.04-arm
+      platform: linux/arm64
+
+  release:
+    needs: [build-amd64, build-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -47,7 +67,6 @@ jobs:
           echo "IMAGE=$image" >> "$GITHUB_ENV"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "PACKAGE_VERSION=zarf-$GITHUB_REF_NAME" >> "$GITHUB_ENV"
-      - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -60,24 +79,20 @@ jobs:
       - uses: zarf-dev/setup-zarf@v1.0.1
         with:
           version: ${{ env.ZARF_VERSION }}
-      - name: Build and push the multi-platform image
+      - name: Assemble the multi-platform image index
         id: image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ github.ref_name }}
-            ${{ env.IMAGE }}:${{ env.VERSION }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ env.VERSION }}
-          provenance: mode=max
-          sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+        shell: bash
+        env:
+          AMD64_DIGEST: ${{ needs.build-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.build-arm64.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$AMD64_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$ARM64_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker buildx imagetools create --tag "$IMAGE:$GITHUB_REF_NAME" --tag "$IMAGE:$VERSION" \
+            "$IMAGE@$AMD64_DIGEST" "$IMAGE@$ARM64_DIGEST"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME" --format '{{.Manifest.Digest}}')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Sign the image index and export its manifest and SBOMs
         shell: bash
         env:
