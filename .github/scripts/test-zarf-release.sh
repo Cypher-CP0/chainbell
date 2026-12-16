@@ -52,7 +52,7 @@ case "$mode" in
     time run_readme_block deploy
     ;;
   offline)
-    trap 'status=$?; trap - ERR; report_cluster_failure; exit "$status"' ERR
+    trap 'status=$?; trap - ERR; report_cluster_failure; tail -60 dockerd-offline.log || true; exit "$status"' ERR
     export HOME="$PWD/offline-home"
     mkdir -p "$HOME"
     ip link set lo up
@@ -63,7 +63,9 @@ case "$mode" in
     fi
     echo 'The isolated network namespace has no external route.'
     export DOCKER_HOST="unix://$PWD/offline-docker.sock"
-    dockerd --host "$DOCKER_HOST" --data-root "$PWD/docker-data" --exec-root "$PWD/docker-exec" \
+    printf '%s\n' '{"features":{"containerd-snapshotter":false}}' > docker-offline.json
+    dockerd --config-file "$PWD/docker-offline.json" --storage-driver vfs \
+      --host "$DOCKER_HOST" --data-root "$PWD/docker-data" --exec-root "$PWD/docker-exec" \
       --pidfile "$PWD/dockerd.pid" > dockerd-offline.log 2>&1 &
     daemon_pid=$!
     for attempt in {1..40}; do

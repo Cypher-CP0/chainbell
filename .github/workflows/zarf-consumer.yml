@@ -80,5 +80,5 @@ jobs:
             esac
           done
           cd "$offline"
-          sudo env "PATH=$PATH" "TAG=$TAG" unshare --net --mount --propagation private \
+          sudo env "PATH=$PATH" "TAG=$TAG" unshare --net \
             bash "$GITHUB_WORKSPACE/.github/scripts/test-zarf-release.sh" offline "$GITHUB_WORKSPACE/release-demo/README.md"
