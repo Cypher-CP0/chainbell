@@ -119,7 +119,7 @@ kubectl -n chainbell create secret generic chainbell-secrets \
   --from-file=CHAINBELL_ENCRYPTION_KEY=<(openssl rand -hex 32) \
   --from-file=CHAINBELL_API_KEY=<(openssl rand -hex 32 | tr -d '\n')
 
-zarf package deploy "$DEPLOY_PKG" --confirm --verify=always \
+zarf package deploy "$DEPLOY_PKG" --confirm --verify=always --timeout 150s \
   "${local_roots[@]}" "${chainbell_signer[@]}"
 kubectl -n chainbell rollout status deployment/chainbell --timeout=120s
 kubectl -n chainbell get pvc chainbell-data
@@ -127,8 +127,8 @@ kubectl -n chainbell get pvc chainbell-data
 kubectl -n chainbell port-forward service/chainbell 18080:8080 > port-forward.log 2>&1 &
 port_forward_pid=$!
 trap 'kill "$port_forward_pid" 2>/dev/null || true' EXIT
-curl -fSs --retry 15 --retry-connrefused http://127.0.0.1:18080/healthz
-curl -fSs http://127.0.0.1:18080/metrics | tee metrics.txt
+curl -fSs --max-time 10 --retry 8 --retry-max-time 45 --retry-connrefused http://127.0.0.1:18080/healthz
+curl -fSs --max-time 10 http://127.0.0.1:18080/metrics | tee metrics.txt
 grep -F '# TYPE chainbell_deliveries gauge' metrics.txt
 kill "$port_forward_pid"
 trap - EXIT

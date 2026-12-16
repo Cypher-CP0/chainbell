@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 mode=${1:?Usage: test-zarf-release.sh MODE README}
 readme=${2:?A path to the release README is required}
@@ -19,6 +19,15 @@ run_readme_block() {
 
 run_readme_block coordinates
 
+report_cluster_failure() {
+  if [[ -n "${KUBECONFIG:-}" && -s "$KUBECONFIG" ]]; then
+    kubectl --request-timeout=10s get pods -A -o wide || true
+    kubectl --request-timeout=10s -n chainbell get pvc || true
+    kubectl --request-timeout=10s -n chainbell get events --sort-by=.lastTimestamp || true
+    kubectl --request-timeout=10s -n chainbell logs deployment/chainbell --tail=50 || true
+  fi
+}
+
 case "$mode" in
   stage)
     time run_readme_block downloads
@@ -37,11 +46,13 @@ case "$mode" in
     kubectl get pods -A
     ;;
   online)
+    trap 'status=$?; trap - ERR; report_cluster_failure; exit "$status"' ERR
     time run_readme_block verify
     time run_readme_block online
     time run_readme_block deploy
     ;;
   offline)
+    trap 'status=$?; trap - ERR; report_cluster_failure; exit "$status"' ERR
     export HOME="$PWD/offline-home"
     mkdir -p "$HOME"
     ip link set lo up
@@ -55,10 +66,12 @@ case "$mode" in
     dockerd --host "$DOCKER_HOST" --data-root "$PWD/docker-data" --exec-root "$PWD/docker-exec" \
       --pidfile "$PWD/dockerd.pid" > dockerd-offline.log 2>&1 &
     daemon_pid=$!
-    until docker info >/dev/null 2>&1; do
+    for attempt in {1..40}; do
+      if docker info >/dev/null 2>&1; then break; fi
       if ! kill -0 "$daemon_pid" 2>/dev/null; then cat dockerd-offline.log >&2; exit 1; fi
       sleep 1
     done
+    if ! docker info >/dev/null 2>&1; then cat dockerd-offline.log >&2; exit 1; fi
     time run_readme_block offline
     time run_readme_block verify
     time run_readme_block deploy
