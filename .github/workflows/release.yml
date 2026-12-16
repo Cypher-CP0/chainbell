@@ -139,8 +139,11 @@ jobs:
             --certificate-oidc-issuer "$issuer" "$IMAGE_REF"
           zarf package verify "dist/$archive" --trusted-root "$stage/trusted-root.json" \
             --certificate-identity "$identity" --certificate-oidc-issuer "$issuer"
-          zarf package publish "dist/$archive" "oci://${IMAGE%/*}"
-          package_ref="oci://$IMAGE:$PACKAGE_VERSION-amd64"
+          oci_tag="$PACKAGE_VERSION-amd64"
+          zarf package publish "dist/$archive" "oci://${IMAGE%/*}" --tag "$oci_tag" \
+            --verify=always --trusted-root "$stage/trusted-root.json" \
+            --certificate-identity "$identity" --certificate-oidc-issuer "$issuer"
+          package_ref="oci://$IMAGE:$oci_tag"
           zarf package verify "$package_ref" --trusted-root "$stage/trusted-root.json" \
             --certificate-identity "$identity" --certificate-oidc-issuer "$issuer"
           echo "PACKAGE_REF=$package_ref" >> "$GITHUB_ENV"
