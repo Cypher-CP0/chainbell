@@ -21,6 +21,10 @@ jobs:
   consumer:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [online, offline]
     env:
       TAG: ${{ inputs.tag }}
     steps:
@@ -53,16 +57,18 @@ jobs:
           cd "$testdir"
           bash "$GITHUB_WORKSPACE/.github/scripts/test-zarf-release.sh" stage "$GITHUB_WORKSPACE/release-demo/README.md"
       - name: Run the Zarf getting-started tutorial
+        if: ${{ matrix.mode == 'online' && github.event_name == 'push' }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/zarf-consumer
         run: bash "$GITHUB_WORKSPACE/.github/scripts/test-zarf-release.sh" tutorial "$GITHUB_WORKSPACE/release-demo/README.md"
       - name: Verify and deploy online from GHCR
+        if: ${{ matrix.mode == 'online' }}
         shell: bash
         working-directory: ${{ runner.temp }}/zarf-consumer
         run: bash "$GITHUB_WORKSPACE/.github/scripts/test-zarf-release.sh" online "$GITHUB_WORKSPACE/release-demo/README.md"
       - name: Verify and deploy without an external network interface
-        if: ${{ !cancelled() }}
+        if: ${{ matrix.mode == 'offline' }}
         shell: bash
         run: |
           stage="$RUNNER_TEMP/zarf-consumer"
