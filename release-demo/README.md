@@ -1,6 +1,6 @@
 # Verify and deploy Chainbell with Zarf
 
-Choose a signed tag from [Chainbell Releases](https://github.com/Cypher-CP0/chainbell/releases). This walkthrough uses `v0.2.2` on Linux amd64. The packaged instance has persistent SQLite storage and exposes `/healthz` and `/metrics`. Its demo configuration has zero chains, so it starts without RPC endpoints. For chain ingestion and webhook delivery, configure services that your cluster can reach. [Chainbell configuration](../README.md#configuration)
+Choose a signed tag from [Chainbell Releases](https://github.com/Cypher-CP0/chainbell/releases). This walkthrough uses `v0.2.3` on Linux amd64. The packaged instance has persistent SQLite storage and exposes `/healthz` and `/metrics`. Its demo configuration has zero chains, so it starts without RPC endpoints. For chain ingestion and webhook delivery, configure services that your cluster can reach. [Chainbell configuration](../README.md#configuration)
 
 ## Stage the release while connected
 
@@ -12,7 +12,7 @@ Open a fresh directory and run the following in Bash. Run all subsequent blocks 
 ```bash
 set -euo pipefail
 REPO=Cypher-CP0/chainbell
-TAG=${TAG:-v0.2.2}
+TAG=${TAG:-v0.2.3}
 ZARF_VERSION=v1.1.0
 IMAGE=ghcr.io/cypher-cp0/chainbell
 PKG="zarf-package-chainbell-amd64-zarf-$TAG.tar.zst"
@@ -69,7 +69,8 @@ gh attestation verify image-manifest.json --repo "$REPO" \
   --bundle provenance.sigstore.json --custom-trusted-root github-trusted-root.jsonl
 zarf package verify "$PKG" "${local_roots[@]}" "${chainbell_signer[@]}"
 zarf package verify "$INIT" "${local_roots[@]}" "${zarf_signer[@]}"
-zarf package inspect images "$PKG" | grep -F "$IMAGE_REF"
+zarf package inspect images "$PKG" --verify=always \
+  "${local_roots[@]}" "${chainbell_signer[@]}" | grep -F "$IMAGE_REF"
 ```
 
 ## Online deployment

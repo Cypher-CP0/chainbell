@@ -22,9 +22,14 @@
 
 - Zarf v1beta1 rejected a bare string under `images` and the v1alpha1 `required: true` component field. `zarf dev lint` and package creation passed after adding `name` to the image entry and using the default component behavior. The old local Chainbell v0.1.0 checkout had no `/metrics` route, so the demo started from public v0.2.0, which includes metrics and requires the SQLite encryption key.
 - The Zarf signing guide shows offline keyless verification and shows deploy-time verification with a key. The consumer needs to combine the keyless identity flags with `--verify=always` for pull and deploy. The Chainbell README pins exact workflow identities for both the app and init archives.
+- Zarf v1.1.0 publishes to `metadata.version` by default. Its OCI index records the architecture and the registry tag keeps the version alone. Set `--tag` explicitly to publish a name with an `-amd64` suffix and use that exact name in the release notes.
 - The GitHub offline attestation example uses a local artifact. It leaves the equivalent local file for an OCI image implicit. The release exports the raw OCI index and checks its SHA-256 against the build output before publishing it.
 - Keep the first disconnected bootstrap in the release test. A pre-initialized cluster can conceal a missing init archive or kind node image. Maintain a small explicit list of transfer inputs alongside the release.
 
 ## Consumer test record
 
 The local setup used Zarf v1.1.0, Cosign v3.1.6, kind v0.33.0, and Docker Desktop 29.9.2 in WSL. A fresh kind cluster became ready in 16 seconds and verification of the signed upstream init archive took 7.4 seconds. A local Chainbell v0.2.0 package built in 19.5 seconds and passed Zarf signature and checksum verification with a disposable Cosign key. The test registry failed to start after the Windows drive reached 0 bytes free and Docker's snapshot store became read-only. The DOS Games tutorial reached the Zarf seed-registry step before the injector timed out after 1 minute 58 seconds.
+
+An additional WSL verification run had only a loopback interface and could not resolve GHCR. Zarf verified the upstream keyless init archive with the staged Sigstore root in 11.3 seconds and the local smoke archive with its staged public key in 3.8 seconds. Both checksum and signature checks passed.
+
+The previous emulated ARM image job took 45 minutes. The v0.2.1 publication run was cancelled during the image build, leaving its Git tag in place. Starting with v0.2.2, GitHub builds amd64 and arm64 in parallel on native runners and merges the two digests into the signed image index. [Cancelled v0.2.1 run](https://github.com/Cypher-CP0/chainbell/actions/runs/49795036151)
