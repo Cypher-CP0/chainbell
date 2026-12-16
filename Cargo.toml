@@ -1,6 +1,6 @@
 [package]
 name = "chainbell"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Self-hosted on-chain events delivered as signed webhooks, for any chain."
 license = "MIT"

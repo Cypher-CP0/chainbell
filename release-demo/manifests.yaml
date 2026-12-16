@@ -1,0 +1,96 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: chainbell-config
+data:
+  chainbell.toml: |
+    chains = []
+
+    [server]
+    bind = "0.0.0.0:8080"
+
+    [storage]
+    path = "/data/chainbell.db"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: chainbell-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chainbell
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: chainbell
+  template:
+    metadata:
+      labels:
+        app: chainbell
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: chainbell
+          image: __CHAINBELL_IMAGE__
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          envFrom:
+            - secretRef:
+                name: chainbell-secrets
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          volumeMounts:
+            - name: config
+              mountPath: /etc/chainbell
+              readOnly: true
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: config
+          configMap:
+            name: chainbell-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: chainbell-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chainbell
+spec:
+  selector:
+    app: chainbell
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

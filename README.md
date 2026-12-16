@@ -35,6 +35,8 @@ cargo test --locked --release --test evm_flow benchmark_evm_catch_up_and_webhook
 
 ## Quick start
 
+For a signed Kubernetes deployment with online and offline verification, see the [Zarf release guide](release-demo/README.md).
+
 Generate a 32-byte encryption key once with `openssl rand -hex 32`. Store it as `CHAINBELL_ENCRYPTION_KEY` in your environment, a protected and git-ignored `.env` file, or a secret manager. Keep the same key across restarts.
 
 ```bash
