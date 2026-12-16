@@ -1,5 +1,9 @@
 # Release verification findings
 
+## TL;DR
+
+Chainbell v0.2.3 passed the online consumer test in **1m 42s** and the disconnected test in **1m 37s**, after staging. The disconnected test used pre-staged artifacts, trust roots, and bootstrap dependencies to verify the release and deploy it to a fresh kind cluster on Linux amd64 with no external route. Kubernetes bound the SQLite volume, and Chainbell served local `/healthz` and `/metrics` responses with zero chains configured. [Consumer test logs](https://github.com/Cypher-CP0/chainbell/actions/runs/49800808709)
+
 ## What the consumer needs
 
 1. **Two trust-root files.** Zarf and Cosign accept Sigstore TrustedRoot JSON. GitHub CLI's offline attestation verification accepts the JSONL produced by `gh attestation trusted-root`. Generate them on a connected machine independently of the release assets. The verification commands also pin the issuer, the signing workflow and the tag. [Zarf package signing](https://docs.zarf.dev/ref/package-signing/) · [GitHub offline verification](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/verify-attestations-offline)
