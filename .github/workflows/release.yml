@@ -155,3 +155,9 @@ jobs:
           docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE_REF"
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Chainbell $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
+
+  consumer:
+    needs: release
+    uses: ./.github/workflows/zarf-consumer.yml
+    with:
+      tag: ${{ github.ref_name }}

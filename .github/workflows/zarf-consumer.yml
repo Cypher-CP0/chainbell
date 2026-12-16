@@ -1,0 +1,78 @@
+name: Zarf consumer test
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing signed release tag
+        type: string
+        required: true
+        default: v0.2.1
+
+permissions:
+  contents: read
+
+jobs:
+  consumer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: zarf-dev/setup-zarf@v1.0.1
+        with:
+          version: v1.1.0
+      - uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Install kind and identify the toolchain
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          curl -fLSs https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64 -o "$RUNNER_TEMP/tools/kind"
+          chmod +x "$RUNNER_TEMP/tools/kind"
+          "$RUNNER_TEMP/tools/kind" version
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          docker version --format '{{.Server.Version}}'
+          zarf version
+          gh --version
+          kubectl version --client
+      - name: Stage release and bootstrap files from public sources
+        shell: bash
+        run: |
+          testdir="$RUNNER_TEMP/zarf-consumer"
+          mkdir -p "$testdir"
+          cd "$testdir"
+          bash "$GITHUB_WORKSPACE/.github/scripts/test-zarf-release.sh" stage "$GITHUB_WORKSPACE/release-demo/README.md"
+      - name: Run the Zarf getting-started tutorial
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/zarf-consumer
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/test-zarf-release.sh" tutorial "$GITHUB_WORKSPACE/release-demo/README.md"
+      - name: Verify and deploy online from GHCR
+        shell: bash
+        working-directory: ${{ runner.temp }}/zarf-consumer
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/test-zarf-release.sh" online "$GITHUB_WORKSPACE/release-demo/README.md"
+      - name: Verify and deploy without an external network interface
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          stage="$RUNNER_TEMP/zarf-consumer"
+          offline="$RUNNER_TEMP/zarf-offline"
+          mkdir -p "$offline"
+          for file in "$stage"/*; do
+            case "${file##*/}" in
+              *.tar|*.tar.zst|*.json|*.jsonl|SHA256SUMS) ln -s "$file" "$offline/" ;;
+            esac
+          done
+          cd "$offline"
+          sudo env "PATH=$PATH" "TAG=$TAG" unshare --net --mount --propagation private \
+            bash "$GITHUB_WORKSPACE/.github/scripts/test-zarf-release.sh" offline "$GITHUB_WORKSPACE/release-demo/README.md"
