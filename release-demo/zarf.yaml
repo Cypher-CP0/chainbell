@@ -7,7 +7,6 @@ metadata:
   description: Chainbell API and SQLite storage with a disconnected demo configuration
 components:
   - name: chainbell
-    required: true
     images:
       - name: __CHAINBELL_IMAGE__
     manifests:
