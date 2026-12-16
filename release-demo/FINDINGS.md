@@ -20,10 +20,11 @@
 
 ## Documentation gaps and process changes
 
+- Zarf v1beta1 rejected a bare string under `images` and the v1alpha1 `required: true` component field. `zarf dev lint` and package creation passed after adding `name` to the image entry and using the default component behavior. The old local Chainbell v0.1.0 checkout had no `/metrics` route, so the demo started from public v0.2.0, which includes metrics and requires the SQLite encryption key.
 - The Zarf signing guide shows offline keyless verification and shows deploy-time verification with a key. The consumer needs to combine the keyless identity flags with `--verify=always` for pull and deploy. The Chainbell README pins exact workflow identities for both the app and init archives.
 - The GitHub offline attestation example uses a local artifact. It leaves the equivalent local file for an OCI image implicit. The release exports the raw OCI index and checks its SHA-256 against the build output before publishing it.
 - Keep the first disconnected bootstrap in the release test. A pre-initialized cluster can conceal a missing init archive or kind node image. Maintain a small explicit list of transfer inputs alongside the release.
 
 ## Consumer test record
 
-See the `v0.2.1` release notes for the run results and timings. This file documents the verification contract before the release tag is built.
+The local setup used Zarf v1.1.0, Cosign v3.1.6, kind v0.33.0, and Docker Desktop 29.9.2 in WSL. A fresh kind cluster became ready in 16 seconds and verification of the signed upstream init archive took 7.4 seconds. A local Chainbell v0.2.0 package built in 19.5 seconds and passed Zarf signature and checksum verification with a disposable Cosign key. The test registry failed to start after the Windows drive reached 0 bytes free and Docker's snapshot store became read-only. The DOS Games tutorial reached the Zarf seed-registry step before the injector timed out after 1 minute 58 seconds.
